@@ -38,6 +38,22 @@ and suggests a delay at a chosen percentile (p95 by default), falling back to a
 static value until it has enough samples. Hedging at roughly p95 keeps the
 extra-call rate near 5%.
 
+Pass the tracker to `hedged_complete(..., tracker=tracker)` and it records each
+winner's own attempt duration and uses the tracker's delay instead of
+`HedgePolicy.hedge_delay`.
+
+## Capping extra calls
+
+`HedgeBudget(max_ratio=0.1)` limits timer-driven hedges to a share of requests:
+
+```python
+budget = HedgeBudget(max_ratio=0.1)
+await hedged_complete(provider, request, policy, tracker=tracker, budget=budget)
+```
+
+When the budget is spent the request waits on its primary attempt. Retries after
+a retryable failure are not hedges and are bounded by `max_attempts` only.
+
 ## Simulated results
 
 `scripts/simulate.py` draws 10,000 synthetic latencies (seed 7): a lognormal
