@@ -4,7 +4,9 @@ import asyncio
 import time
 from dataclasses import dataclass
 
+from .budget import HedgeBudget
 from .errors import AttemptsExhausted, DeadlineExceeded, FatalError, RetryableError
+from .latency import LatencyTracker
 from .provider import Provider, Request, Response
 
 DEFAULT_MAX_ATTEMPTS = 2
@@ -34,10 +36,16 @@ class HedgeResult:
 
 
 async def hedged_complete(
-    provider: Provider, request: Request, policy: HedgePolicy
+    provider: Provider,
+    request: Request,
+    policy: HedgePolicy,
+    *,
+    tracker: LatencyTracker | None = None,
+    budget: HedgeBudget | None = None,
 ) -> HedgeResult:
     start = time.monotonic()
     pending: dict[asyncio.Task[Response], int] = {}
+    launched_at: dict[int, float] = {}
     started = 0
     last_error: RetryableError | None = None
 
@@ -45,9 +53,12 @@ async def hedged_complete(
         nonlocal started
         task = asyncio.ensure_future(provider.complete(request))
         pending[task] = started
+        launched_at[started] = time.monotonic()
         started += 1
 
     try:
+        if budget is not None:
+            budget.record_request()
         launch()
         while pending:
             remaining = policy.deadline - (time.monotonic() - start)
@@ -55,19 +66,28 @@ async def hedged_complete(
                 raise DeadlineExceeded(
                     f"no answer within {policy.deadline}s after {started} attempt(s)"
                 )
-            can_hedge = started < policy.max_attempts
-            wait_for = min(policy.hedge_delay, remaining) if can_hedge else remaining
+            can_hedge = started < policy.max_attempts and (
+                budget is None or budget.allows_hedge()
+            )
+            hedge_delay = tracker.hedge_delay() if tracker else policy.hedge_delay
+            wait_for = min(hedge_delay, remaining) if can_hedge else remaining
             done, _ = await asyncio.wait(
                 pending, timeout=wait_for, return_when=asyncio.FIRST_COMPLETED
             )
             if not done:
                 if can_hedge and wait_for < remaining:
+                    if budget is not None:
+                        budget.record_hedge()
                     launch()
                 continue
             for task in done:
                 index = pending.pop(task)
                 error = task.exception()
                 if error is None:
+                    if tracker is not None:
+                        # The winner's own duration, not the request's: a hedge
+                        # that won after 0.3s says the provider can answer in 0.3s.
+                        tracker.record(time.monotonic() - launched_at[index])
                     return HedgeResult(task.result(), index, started)
                 if isinstance(error, RetryableError):
                     last_error = error
